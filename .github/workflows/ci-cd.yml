@@ -9,8 +9,15 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    name: Security checks
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+
   verify:
     name: Build and test Java application
+    needs: security
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -30,6 +37,17 @@ jobs:
 
       - name: Maven cache hit - ${{ steps.java.outputs.cache-hit }}
         run: mvn --batch-mode --no-transfer-progress clean verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-test-reports
+          path: |
+            target/surefire-reports/*.xml
+            target/surefire-reports/*.txt
+          retention-days: 30
+          if-no-files-found: warn
 
       - name: Upload executable JAR
         uses: actions/upload-artifact@v7
@@ -120,7 +138,7 @@ jobs:
       - name: Smoke test Docker container
         shell: bash
         run: |
-          printf 'help\nexit\n' | docker run --rm -i "$IMAGE_NAME:sha-$GITHUB_SHA" > docker-test.log
+          printf 'help\nexit\n' | docker run --rm -i "$IMAGE_NAME:sha-$GITHUB_SHA" --cli > docker-test.log
           cat docker-test.log
           grep -Fq 'budget-set' docker-test.log
           grep -Fq 'До свидания!' docker-test.log
