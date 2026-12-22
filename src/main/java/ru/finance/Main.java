@@ -20,12 +20,55 @@ import ru.finance.infrastructure.persistence.JsonWalletStorage;
 import ru.finance.infrastructure.repository.InMemoryUserRepository;
 import ru.finance.infrastructure.repository.PersistentWalletRepository;
 import ru.finance.infrastructure.security.Pbkdf2PasswordHasher;
+import ru.finance.web.FinanceHttpServer;
 
 public final class Main {
+
+    private static final int DEFAULT_PORT = 8080;
 
     private Main() {}
 
     public static void main(String[] args) {
+        if (args.length > 0 && "--web".equals(args[0])) {
+            startWebServer();
+            return;
+        }
+
+        startConsoleApplication();
+    }
+
+    private static void startWebServer() {
+        try {
+            int port = resolvePort();
+
+            FinanceHttpServer server = new FinanceHttpServer(port);
+
+            Runtime.getRuntime().addShutdownHook(new Thread(server::stop));
+
+            server.start();
+        } catch (IOException | IllegalArgumentException exception) {
+            System.err.println("Failed to start HTTP server: " + exception.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static int resolvePort() {
+        String value = System.getenv("PORT");
+
+        if (value == null || value.isBlank()) {
+            return DEFAULT_PORT;
+        }
+
+        int port = Integer.parseInt(value);
+
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("Invalid HTTP port");
+        }
+
+        return port;
+    }
+
+    private static void startConsoleApplication() {
         ConsoleIO io =
                 new ConsoleIO(
                         new InputStreamReader(System.in, StandardCharsets.UTF_8),
