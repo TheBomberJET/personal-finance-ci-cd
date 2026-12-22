@@ -9,8 +9,44 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    name: Security checks
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+
+  ansible-check:
+    name: Validate Ansible inventory and playbook
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible with the community.docker collection
+        run: |
+          python -m venv "$RUNNER_TEMP/ansible-env"
+          "$RUNNER_TEMP/ansible-env/bin/python" -m pip install --quiet 'ansible>=13.1,<14'
+          echo "$RUNNER_TEMP/ansible-env/bin" >> "$GITHUB_PATH"
+      - name: Validate configuration without production secrets
+        env:
+          DEPLOY_HOST: 192.0.2.1
+          DEPLOY_USER: testuser
+          ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED: 'True'
+        run: |
+          set -euo pipefail
+          ansible-inventory -i ansible/inventory.yml --graph | grep -F finance_server
+          ansible-doc -t module community.docker.docker_container > /dev/null
+          ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --syntax-check
+
   verify:
     name: Build and test Java application
+    needs: security
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -31,6 +67,17 @@ jobs:
       - name: Maven cache hit - ${{ steps.java.outputs.cache-hit }}
         run: mvn --batch-mode --no-transfer-progress clean verify
 
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-test-reports
+          path: |
+            target/surefire-reports/*.xml
+            target/surefire-reports/*.txt
+          retention-days: 30
+          if-no-files-found: warn
+
       - name: Upload executable JAR
         uses: actions/upload-artifact@v7
         with:
@@ -39,8 +86,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  deploy:
-    name: Deploy and smoke test Java application
+  jar-smoke:
+    name: Smoke test executable JAR
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -67,60 +114,199 @@ jobs:
           grep -Fq 'budget-set' log.txt
           grep -Fq 'До свидания!' log.txt
 
-  docker-publish:
-    name: Build and publish Docker image
-    needs: deploy
+  docker-test:
+    name: Docker build, E2E and Trivy
+    needs: jar-smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-
-    permissions:
-      contents: read
-      packages: write
-
+    timeout-minutes: 30
     env:
-      REGISTRY: ghcr.io
-      IMAGE_NAME: ghcr.io/thebomberjet/personal-finance-ci-cd
-
+      IMAGE: personal-finance:sha-${{ github.sha }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build and push Docker image
+      - name: Build and load Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+          load: true
+          tags: ${{ env.IMAGE }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Pull published Docker image
-        run: docker pull "$IMAGE_NAME:sha-$GITHUB_SHA"
-
-      - name: Smoke test Docker container
-        shell: bash
+      - name: E2E - register, add income and expense, verify balance
         run: |
-          printf 'help\nexit\n' | docker run --rm -i "$IMAGE_NAME:sha-$GITHUB_SHA" > docker-test.log
-          cat docker-test.log
-          grep -Fq 'budget-set' docker-test.log
-          grep -Fq 'До свидания!' docker-test.log
+          set -euo pipefail
+          bash scripts/e2e-test.sh "$IMAGE" | tee "$RUNNER_TEMP/e2e.log"
+
+      - name: Check HTTP server in the same image
+        run: |
+          set -euo pipefail
+          docker run -d --name finance-http -p 127.0.0.1:8080:8080 "$IMAGE"
+          trap 'docker rm -f finance-http >/dev/null' EXIT
+          health="$RUNNER_TEMP/health.json"
+          for attempt in {1..30}; do
+            echo "Checking /health ($attempt/30)"
+            if code=$(curl -sS --max-time 2 -o "$health" -w '%{http_code}' \
+                http://127.0.0.1:8080/health) &&
+                [[ "$code" == 200 ]] && jq -e '.status == "UP"' "$health" >/dev/null; then
+              echo "HTTP 200 OK"
+              cat "$health"
+              echo
+              exit 0
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' finance-http)" != true ]]; then
+              break
+            fi
+            if (( attempt < 30 )); then sleep 1; fi
+          done
+          echo "::error::HTTP health check failed"
+          docker logs finance-http
+          exit 1
+
+      - name: Save tested image and scan with Trivy
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/scan"
+          docker save -o "$RUNNER_TEMP/scan/image.tar" "$IMAGE"
+          docker run --rm -v "$RUNNER_TEMP/scan:/scan:ro" aquasec/trivy:0.69.3 \
+            image --input /scan/image.tar --scanners vuln --format json \
+            --severity HIGH,CRITICAL > "$RUNNER_TEMP/trivy-image.json"
+          jq -e '(.Results | length) > 0' "$RUNNER_TEMP/trivy-image.json"
+          jq -r '.Results[] | .Vulnerabilities[]? |
+            [.VulnerabilityID, .PkgName, .Severity, (.FixedVersion // "-")] | @tsv' \
+            "$RUNNER_TEMP/trivy-image.json"
+          jq -e '[.Results[] | .Vulnerabilities[]? |
+            select(.Severity == "CRITICAL" and (.FixedVersion // "") != "")] |
+            length == 0' "$RUNNER_TEMP/trivy-image.json"
+
+      - name: Upload Docker test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-test-reports
+          path: |
+            ${{ runner.temp }}/e2e.log
+            ${{ runner.temp }}/health.json
+            ${{ runner.temp }}/trivy-image.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Transfer tested image for publication
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-image
+          path: ${{ runner.temp }}/scan/image.tar
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-publish:
+    name: Publish tested image to GHCR
+    needs: [docker-test, ansible-check]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REPOSITORY: ghcr.io/thebomberjet/personal-finance-ci-cd
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tested-image
+
+      - name: Load the tested image
+        run: docker load -i image.tar
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish versioned image and verify download
+        run: |
+          set -eu
+          target="$REPOSITORY:sha-$GITHUB_SHA"
+          docker tag "personal-finance:sha-$GITHUB_SHA" "$target"
+          docker push "$target"
+          docker pull "$target"
+          echo "Published $target" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy via Ansible and verify idempotence
+    needs: docker-publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: personal-finance-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible with the community.docker collection
+        run: |
+          python -m venv "$RUNNER_TEMP/ansible-env"
+          "$RUNNER_TEMP/ansible-env/bin/python" -m pip install --quiet 'ansible>=13.1,<14'
+          echo "$RUNNER_TEMP/ansible-env/bin" >> "$GITHUB_PATH"
+      - name: Connect to Tailscale using GitHub OIDC
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+
+      - name: Deploy and repeat the same playbook on the remote server
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          ANSIBLE_HOST_KEY_CHECKING: 'True'
+          ANSIBLE_NOCOLOR: '1'
+          ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED: 'True'
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${DEPLOY_SSH_KEY:?}" "${DEPLOY_KNOWN_HOSTS:?}"
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/finance.XXXXXXXX")
+          trap 'rm -f "$dir/key" "$dir/known_hosts" "$dir/repeat.log"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$dir/known_hosts"
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          ssh-keygen -y -P '' -f "$dir/key" > /dev/null
+          ssh-keygen -F "$DEPLOY_HOST" -f "$dir/known_hosts" > /dev/null
+          export ANSIBLE_SSH_COMMON_ARGS="-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts -o HostKeyAlgorithms=ssh-ed25519"
+          play=(ansible-playbook -i ansible/inventory.yml --private-key "$dir/key" ansible/deploy.yml)
+          echo "First deployment"
+          "${play[@]}"
+          echo "Second deployment: idempotence check"
+          "${play[@]}" | tee "$dir/repeat.log"
+          grep -Eq '^finance_server[[:space:]]*:[[:space:]]+ok=[1-9][0-9]*[[:space:]]+changed=0[[:space:]]+unreachable=0[[:space:]]+failed=0([[:space:]]|$)' "$dir/repeat.log"
+          echo "Remote HTTP checks passed. Second deployment: changed=0, unreachable=0, failed=0." >> "$GITHUB_STEP_SUMMARY"
