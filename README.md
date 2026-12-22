@@ -475,9 +475,9 @@ verify и deploy при отправке изменений в ветку master
 | Action | Назначение |
 |--------|------------|
 | `actions/checkout@v6` | Получение исходного кода |
-| `docker/login-action@v3` | Авторизация в Registry |
-| `docker/setup-buildx-action@v3` | Настройка Docker Buildx |
-| `docker/build-push-action@v6` | Сборка, тегирование и публикация образа |
+| `docker/login-action@v4` | Авторизация в Registry |
+| `docker/setup-buildx-action@v4` | Настройка Docker Buildx |
+| `docker/build-push-action@v7` | Сборка, тегирование и публикация образа |
 
 ### Docker Registry
 
