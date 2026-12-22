@@ -1,0 +1,28 @@
+# Git
+.git
+.github
+.gitignore
+.gitattributes
+
+# IntelliJ IDEA
+.idea
+*.iml
+out
+
+# Maven build
+target
+
+# Application data
+data
+exports
+reports
+
+# Documentation
+docs
+README.md
+
+# Temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
