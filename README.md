@@ -5,6 +5,12 @@
 Консольное Java-приложение для управления личными финансами:
 учёта доходов и расходов, планирования бюджетов и просмотра статистики.
 
+[Запуск в Docker](#docker) · [Этапы CI/CD](#pipeline) · [Деплой](#deployment) · [GitHub Actions](https://github.com/TheBomberJET/personal-finance-ci-cd/actions)
+
+Предыдущие работы с исходным кодом и инструкциями доступны по постоянным ссылкам
+[ДЗ 1 — сборка и тестирование](https://github.com/TheBomberJET/personal-finance-ci-cd/tree/c8cef89faf5faf48e98f42a4e61e421c69490d9e) и
+[ДЗ 2 — контейнеризация и GHCR](https://github.com/TheBomberJET/personal-finance-ci-cd/tree/f979cc1cfe9a1ac4e26864c3b5bd41187afff57c).
+
 ## Возможности
 
 - Регистрация и авторизация нескольких пользователей.
@@ -298,6 +304,87 @@ mvn spotless:check
 В IntelliJ IDEA команды Maven доступны в панели Maven.
 Для полной проверки выберите `Lifecycle → verify`.
 
+<a id="docker"></a>
+## Запуск в Docker
+
+Из корня проекта в Bash на машине с Docker выполните команды ниже.
+[Dockerfile](Dockerfile) собирает JAR в Maven с JDK 17. В итоговый образ на базе Temurin JRE 17 попадает готовый JAR. Процесс работает от имени обычного пользователя.
+
+```bash
+docker build -t personal-finance:local .
+docker run -d --name finance-local -p 127.0.0.1:18080:8080 personal-finance:local
+curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:18080/health
+curl -fsS http://127.0.0.1:18080/
+```
+
+Контейнер по умолчанию запускает HTTP-сервер. Оба запроса должны вернуть HTTP 200.
+Для проверки готовности служит ответ `{"status":"UP"}`, для идентификации приложения — `{"application":"Personal Finance","status":"RUNNING"}`.
+Без Docker тот же сервер запускается командой `java -jar target/personal-finance.jar --web` на порту 8080.
+
+Финансовые операции доступны в интерактивном режиме. Именованный том сохраняет данные между запусками.
+
+```bash
+docker run --rm -it -v personal-finance-data:/app/data personal-finance:local --cli
+bash scripts/e2e-test.sh personal-finance:local
+```
+
+<a id="pipeline"></a>
+## CI/CD итогового проекта
+
+[Основной workflow](.github/workflows/ci-cd.yml) запускается при push, при событиях pull request и вручную через GitHub Actions. Публикация и деплой выполняются только при push в `master`, включая слияние Pull Request.
+
+| Этап | Что проверяется |
+| --- | --- |
+| [Безопасность](.github/workflows/security.yml) | Semgrep анализирует код Java, Trivy проверяет зависимости, Gitleaks ищет секреты в истории Git. |
+| Проверка Ansible | Параллельно с проверками безопасности GitHub Actions проверяет структуру inventory и синтаксис playbook с тестовыми параметрами. Доступ к серверу на этом этапе не требуется. |
+| Java | После проверок безопасности Maven выполняет `clean verify` с модульными и интеграционными тестами и проверкой Spotless. Следующая задача скачивает исполняемый JAR и проверяет его запуск. |
+| Docker | [E2E-сценарий](scripts/e2e-test.sh) проверяет регистрацию, вход, доход 10 000, расход 3 000, баланс 7 000 и выход. В другом контейнере из того же образа проверяется HTTP-ответ /health. |
+| Сканирование образа | Trivy проверяет сохранённый образ. В отчёт входят HIGH и CRITICAL. Наличие CRITICAL с доступным исправлением блокирует публикацию. |
+| Публикация | После проверок Docker и Ansible workflow загружает проверенный образ из артефакта, публикует его в GitHub Container Registry и проверяет скачивание по тегу коммита. |
+| Деплой | Ansible запускает опубликованную версию на отдельной виртуальной машине и повторяет запуск для проверки идемпотентности. |
+
+В разделе Artifacts доступны JAR (`personal-finance`), отчёты JUnit (`junit-test-reports`), Semgrep (`semgrep-sast-report`), Trivy (`trivy-sca-report`) и результаты проверок контейнера (`docker-test-reports`). Результат Gitleaks доступен в журнале задания.
+
+### Скачивание опубликованной версии
+
+В Bash из локальной копии репозитория выберите коммит ветки master, для которого публикация уже прошла.
+Следующий пример берёт последний коммит из обновлённой ссылки origin/master.
+
+```bash
+git fetch origin master
+IMAGE="ghcr.io/thebomberjet/personal-finance-ci-cd:sha-$(git rev-parse origin/master)"
+docker pull "$IMAGE"
+docker run --rm -it "$IMAGE" --cli
+```
+
+Тег `latest` сохранён для второго домашнего задания. Итоговый workflow публикует только `sha-<полный SHA коммита>`. Право `packages: write` получает задача публикации, которая использует встроенный токен GitHub.
+
+<a id="deployment"></a>
+## Развёртывание через Ansible
+
+1. Подготовьте отдельную Linux-машину с Docker Engine, Python 3, OpenSSH и доступом к публичному образу GHCR. Пользователю деплоя нужны вход по ключу и выполнение задач через sudo без запроса пароля. На сервере должен быть свободен локальный порт 8080 для первого запуска.
+2. Подключите машину к Tailscale с тегом `tag:deploy`. Разрешите узлам `tag:ci` подключаться к этому тегу по TCP 22. Настройте доверие OIDC для GitHub с Subject данного репозитория и окружения `production`, разрешением Auth Keys Write и тегом `tag:ci`.
+3. В Secrets репозитория задайте `TS_OAUTH_CLIENT_ID` и `TS_AUDIENCE`. В окружении `production` разрешите ветку `master`. Добавьте туда `DEPLOY_HOST` (адрес Tailscale), `DEPLOY_USER`, `DEPLOY_SSH_KEY` (закрытый ключ) и `DEPLOY_KNOWN_HOSTS` (строка с этим адресом и проверенным публичным ключом хоста ED25519).
+4. Включите виртуальную машину перед слиянием. После push в master откройте задание **Deploy via Ansible and verify idempotence**. Runner получает временный доступ через OIDC. [Inventory](ansible/inventory.yml) читает параметры подключения из окружения. SSH сверяет ключ сервера с записью known_hosts.
+5. [Playbook](ansible/deploy.yml) обеспечивает наличие python3-requests, включает Docker и управляет одним контейнером `personal-finance-production` с политикой перезапуска `unless-stopped`. HTTP доступен только на локальном интерфейсе виртуальной машины.
+
+### Контроль после деплоя
+
+На виртуальной машине выполните следующие команды.
+
+```bash
+sudo docker ps --filter name=personal-finance-production
+curl -i http://127.0.0.1:8080/health
+curl -i http://127.0.0.1:8080/
+```
+
+В журнале второго запуска playbook проверьте строку PLAY RECAP для finance_server. Workflow требует `changed=0`, `unreachable=0` и `failed=0`. Так проверяется повторное применение той же версии без лишних изменений. При остановленной виртуальной машине приложение недоступно и новый деплой выполнить нельзя.
+
+## Архив инструкций к предыдущим заданиям
+
+<details>
+<summary>Сборка, публикация и запуск до добавления HTTP-сервера и Ansible</summary>
+
 ## CI/CD — GitHub Actions
 
 В проекте реализован автоматизированный процесс непрерывной
@@ -565,3 +652,5 @@ Smoke-тест проверяет:
 - выполнение команды help;
 - наличие ожидаемых команд в справке;
 - корректное завершение приложения по команде exit.
+
+</details>
