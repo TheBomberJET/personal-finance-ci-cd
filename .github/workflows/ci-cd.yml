@@ -15,6 +15,35 @@ jobs:
     permissions:
       contents: read
 
+  ansible-check:
+    name: Validate Ansible inventory and playbook
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible with the community.docker collection
+        run: |
+          python -m venv "$RUNNER_TEMP/ansible-env"
+          "$RUNNER_TEMP/ansible-env/bin/python" -m pip install --quiet 'ansible>=13.1,<14'
+          echo "$RUNNER_TEMP/ansible-env/bin" >> "$GITHUB_PATH"
+      - name: Validate configuration without production secrets
+        env:
+          DEPLOY_HOST: 192.0.2.1
+          DEPLOY_USER: testuser
+          ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED: 'True'
+        run: |
+          set -euo pipefail
+          ansible-inventory -i ansible/inventory.yml --graph | grep -F finance_server
+          ansible-doc -t module community.docker.docker_container > /dev/null
+          ansible-playbook -i ansible/inventory.yml ansible/deploy.yml --syntax-check
+
   verify:
     name: Build and test Java application
     needs: security
@@ -185,7 +214,7 @@ jobs:
 
   docker-publish:
     name: Publish tested image to GHCR
-    needs: docker-test
+    needs: [docker-test, ansible-check]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -217,3 +246,67 @@ jobs:
           docker push "$target"
           docker pull "$target"
           echo "Published $target" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy via Ansible and verify idempotence
+    needs: docker-publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: personal-finance-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Ansible with the community.docker collection
+        run: |
+          python -m venv "$RUNNER_TEMP/ansible-env"
+          "$RUNNER_TEMP/ansible-env/bin/python" -m pip install --quiet 'ansible>=13.1,<14'
+          echo "$RUNNER_TEMP/ansible-env/bin" >> "$GITHUB_PATH"
+      - name: Connect to Tailscale using GitHub OIDC
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci
+
+      - name: Deploy and repeat the same playbook on the remote server
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          ANSIBLE_HOST_KEY_CHECKING: 'True'
+          ANSIBLE_NOCOLOR: '1'
+          ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED: 'True'
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${DEPLOY_SSH_KEY:?}" "${DEPLOY_KNOWN_HOSTS:?}"
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/finance.XXXXXXXX")
+          trap 'rm -f "$dir/key" "$dir/known_hosts" "$dir/repeat.log"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$dir/known_hosts"
+          unset DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS
+          ssh-keygen -y -P '' -f "$dir/key" > /dev/null
+          ssh-keygen -F "$DEPLOY_HOST" -f "$dir/known_hosts" > /dev/null
+          export ANSIBLE_SSH_COMMON_ARGS="-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$dir/known_hosts -o HostKeyAlgorithms=ssh-ed25519"
+          play=(ansible-playbook -i ansible/inventory.yml --private-key "$dir/key" ansible/deploy.yml)
+          echo "First deployment"
+          "${play[@]}"
+          echo "Second deployment: idempotence check"
+          "${play[@]}" | tee "$dir/repeat.log"
+          grep -Eq '^finance_server[[:space:]]*:[[:space:]]+ok=[1-9][0-9]*[[:space:]]+changed=0[[:space:]]+unreachable=0[[:space:]]+failed=0([[:space:]]|$)' "$dir/repeat.log"
+          echo "Remote HTTP checks passed. Second deployment: changed=0, unreachable=0, failed=0." >> "$GITHUB_STEP_SUMMARY"

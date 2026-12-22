@@ -1,0 +1,61 @@
+---
+- name: Deploy Personal Finance from GHCR
+  hosts: production
+  gather_facts: false
+  become: true
+  vars:
+    revision: "{{ lookup('ansible.builtin.env', 'GITHUB_SHA', default=undef()) }}"
+    image_name: "ghcr.io/thebomberjet/personal-finance-ci-cd:sha-{{ revision }}"
+  tasks:
+    - name: Validate the commit ID before deployment
+      ansible.builtin.assert:
+        that:
+          - revision is match('^[a-f0-9]{40}$')
+
+    - name: Ensure the Docker module can use Python requests
+      ansible.builtin.apt:
+        name: python3-requests
+        state: present
+
+    - name: Ensure Docker is enabled and running
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Run the published image for this commit
+      community.docker.docker_container:
+        name: personal-finance-production
+        image: "{{ image_name }}"
+        pull: missing
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "127.0.0.1:8080:8080"
+
+    - name: Wait for the HTTP server on the deployment host
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        status_code: 200
+        return_content: true
+        use_proxy: false
+      register: health
+      until: (health.status | default(0)) == 200 and (health.json | default({})).get('status') == 'UP'
+      retries: 30
+      delay: 2
+
+    - name: Confirm the application identity
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/
+        status_code: 200
+        return_content: true
+        use_proxy: false
+      register: homepage
+      failed_when: >-
+        (homepage.status | default(0)) != 200 or
+        (homepage.json | default({})).get('application') != 'Personal Finance' or
+        (homepage.json | default({})).get('status') != 'RUNNING'
+
+    - name: Print the verified deployment result
+      ansible.builtin.debug:
+        msg: "{{ image_name }} /health HTTP {{ health.status }} {{ health.json.status }} / HTTP {{ homepage.status }} {{ homepage.json.status }}"
