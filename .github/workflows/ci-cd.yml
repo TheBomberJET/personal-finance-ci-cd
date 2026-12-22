@@ -125,10 +125,25 @@ jobs:
           set -euo pipefail
           docker run -d --name finance-http -p 127.0.0.1:8080:8080 "$IMAGE"
           trap 'docker rm -f finance-http >/dev/null' EXIT
-          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 \
-            http://127.0.0.1:8080/health > "$RUNNER_TEMP/health.json"
-          jq -e '.status == "UP"' "$RUNNER_TEMP/health.json"
-          cat "$RUNNER_TEMP/health.json"
+          health="$RUNNER_TEMP/health.json"
+          for attempt in {1..30}; do
+            echo "Checking /health ($attempt/30)"
+            if code=$(curl -sS --max-time 2 -o "$health" -w '%{http_code}' \
+                http://127.0.0.1:8080/health) &&
+                [[ "$code" == 200 ]] && jq -e '.status == "UP"' "$health" >/dev/null; then
+              echo "HTTP 200 OK"
+              cat "$health"
+              echo
+              exit 0
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' finance-http)" != true ]]; then
+              break
+            fi
+            if (( attempt < 30 )); then sleep 1; fi
+          done
+          echo "::error::HTTP health check failed"
+          docker logs finance-http
+          exit 1
 
       - name: Save tested image and scan with Trivy
         run: |
